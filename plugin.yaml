@@ -1,13 +1,14 @@
 name: deepseek-search-fetch
-version: 1.0.11
+version: 1.0.12
 requires_hermes: ">=0.22.0"
-description: "DeepSeek Search & Fetch as a Hermes web backend: routes web_search and web_extract through api.deepseek.com/v1/tools/search and /v1/tools/fetch with your own key. Hits carry rerank_score, authority, date, site_name and site_icon so a result set can be filtered and attributed before anything is fetched, and fetched Markdown has the vendor's punctuation escaping reversed. A need_content setting returns each hit's page text as clean Markdown. Billed by DeepSeek at $0.75 per 1,000 successful requests (failed calls and empty results are free); rate-limited per account (the guide lists 100 QPS for Search and 25 QPS for Fetch, and Fetch also has a per-domain cap), and fetch takes one URL per call. Community plugin, not affiliated with DeepSeek."
+description: "DeepSeek Search & Fetch as a Hermes web backend: routes web_search and web_extract through api.deepseek.com/v1/tools/search and /v1/tools/fetch with your own key. Hits carry rerank_score, authority, date, site_name and site_icon so a result set can be filtered and attributed before anything is fetched, and fetched Markdown has the vendor's punctuation escaping reversed. A need_content setting returns each hit's page text as clean Markdown. Also registers the deepseek_image_search tool for the Search API's text_to_image and image_to_image modes (image URL or local base64 file, optional crop region); image search is billed at the same $0.75 per 1,000 successful requests and shares the 100 QPS Search quota (failed calls and empty results are free). Billed by DeepSeek at $0.75 per 1,000 successful requests (failed calls and empty results are free); rate-limited per account (the guide lists 100 QPS for Search and 25 QPS for Fetch, and Fetch also has a per-domain cap), and fetch takes one URL per call. Community plugin, not affiliated with DeepSeek."
 author: Jason Swindle
 license: MIT
 homepage: https://github.com/JasonSwindle/hermes-deepseek-search-fetch
 kind: backend
 provides_web_providers:
   - deepseek
+provides_tools: [deepseek_image_search]
 requires_env:
   - name: DEEPSEEK_API_KEY
     description: "DeepSeek API key for the Search & Fetch tools (billed per successful request)."

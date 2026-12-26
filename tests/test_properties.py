@@ -228,7 +228,8 @@ if HAVE_HYPOTHESIS:
             out = mod.DeepSeekWebSearchProvider().search(query, limit=3)
             self.assertTrue(out["success"], out)
             sent = json.loads(Handler.seen[-1]["body"].decode("utf-8"))["query"]
-            self.assertEqual(sent, mod._utf8_safe(query))
+            self.assertEqual(sent, mod._clamp_query(mod._utf8_safe(query)))
+            self.assertLessEqual(len(sent), mod._SEARCH_QUERY_MAX)
             sent.encode("utf-8")
 
         @given(ANY_TEXT)

@@ -19,8 +19,8 @@ What it proves, and what it cannot:
   * `localization` is accepted by the endpoint rather than rejected as an unknown field;
   * fetch returns escaped Markdown at the wire and our unescaper turns it back into structure
     (issue #1) — the raw body is captured before `extract()` rewrites it;
-  * a query over 128 characters is clamped client-side and accepted (one billable call;
-    the vendor's own 400 is no longer reachable through the plugin, and the 128-character
+  * a query over 10,000 characters is clamped client-side and accepted (one billable call;
+    the vendor's own 400 is no longer reachable through the plugin, and the 10,000-character
     cap itself stays pinned by the unit tests).
 It does not prove retry behaviour (that would mean provoking 429s on a real account) or anything
 about a Hermes session — `dsweb-integration.py` covers the dispatcher with a mock.
@@ -174,13 +174,13 @@ def main() -> int:
         check("fetched Markdown keeps a heading",
               "# " in content or "\n# " in content, repr(content[:200]))
 
-        # 5. The documented 128-character cap is enforced client-side since 1.0.10:
-        #    a >128-character query is clamped before it is sent, so it must be
+        # 5. The documented 10,000-character cap is enforced client-side:
+        #    a >10,000-character query is clamped before it is sent, so it must be
         #    accepted rather than rejected. The vendor's own 400 is therefore not
-        #    reachable through the plugin; the unit tier pins the 128-character cap
+        #    reachable through the plugin; the unit tier pins the 10,000-character cap
         #    (and the clamp), this check only proves the long query still works live.
-        out = provider().search("x" * 129, limit=1)
-        check("a 129-character query is clamped and accepted",
+        out = provider().search("x" * 10001, limit=1)
+        check("a 10001-character query is clamped and accepted",
               out.get("success") is True and "400" not in str(out.get("error", "")),
               str(out)[:300])
     finally:

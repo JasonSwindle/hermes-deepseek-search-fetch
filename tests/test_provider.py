@@ -19,11 +19,13 @@ tier, `dsweb-integration.py` at the repo root — it installs the plugin into a
 throwaway HERMES_HOME through `hermes plugins install --ref <sha>`, points it at
 a loopback mock and drives the real `web_search` / `web_extract` dispatcher.
 """
+import base64
 import gzip
 import importlib.util
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -242,6 +244,73 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(compressed)
             return
+        if prefix.startswith("/img"):
+            request_body = json.loads(body.decode("utf-8") or "{}")
+            requested_type = request_body.get("type")
+            if prefix.startswith("/img_risk"):
+                return self._send(400, {"error": {
+                    "message": "Content Exists Risk",
+                    "type": "invalid_request_error",
+                    "param": None,
+                    "code": "invalid_request_error",
+                }})
+            if prefix.startswith("/img_nonlist"):
+                return self._send(200, {"type": requested_type, "results": "notalist"})
+            if prefix.startswith("/img_missing"):
+                return self._send(200, {"type": requested_type})
+            if prefix.startswith("/img_empty"):
+                return self._send(200, {"type": requested_type, "results": []})
+            if prefix.startswith("/img_mismatch"):
+                return self._send(200, {"type": "text", "results": []})
+            if prefix.startswith("/img_nullurl"):
+                return self._send(200, {"type": requested_type, "results": [
+                    {"title": "Null Image", "url": "https://example.invalid/page/null",
+                     "snippet": "Only snippet",
+                     "image": {"url": None, "thumbnail_url": None,
+                               "originurl": "https://img.example.invalid/orig.png",
+                               "image_alt": "Alt text"}},
+                ]})
+            if prefix.startswith("/img_malformed"):
+                return self._send(200, {"type": requested_type, "results": [
+                    "not-a-row",
+                    {"title": "Good", "url": "https://example.invalid/page/good",
+                     "summary": "Good summary",
+                     "image": {"url": "https://example.invalid/image/good"}},
+                    42,
+                ]})
+            return self._send(200, {"type": requested_type, "results": [
+                {
+                    "image": {
+                        "originurl": "https://img.example.invalid/origin.png",
+                        "image_alt": "Poster alt",
+                        "url": "https://image.example.invalid/opaque-token",
+                        "thumbnail_url": "https://image.example.invalid/thumb-token",
+                    },
+                    "rerank_score": 2.1,
+                    "title": "Poster Result",
+                    "url": "https://example.invalid/page/1",
+                    "snippet": "Short snippet",
+                    "summary": "Long summary",
+                    "content": [
+                        {"type": "text", "text": "Page text"},
+                        {"type": "image", "img_url": "https://img.example.invalid/segment.png",
+                         "img_alt": "Segment"},
+                    ],
+                    "site_name": "Example Site",
+                    "site_icon": "https://example.invalid/favicon.ico",
+                    "date": "2026-06-01T08:00:00+08:00",
+                    "authority": 2,
+                },
+                {
+                    "title": "Second Image",
+                    "url": "https://example.invalid/page/2",
+                    "snippet": "Snippet only",
+                    "image": {
+                        "url": "https://image.example.invalid/opaque-token-2",
+                        "thumbnail_url": None,
+                    },
+                },
+            ]})
         if prefix.startswith("/mixed"):
             if self.path.endswith(_FETCH):
                 request_body = json.loads(body.decode("utf-8") or "{}")
@@ -555,45 +624,57 @@ class TestSearchContract(MockVendor):
         self.assertEqual(self.last_body()["query"], "lone \ufffd query")
 
     def test_query_at_vendor_cap_is_sent_unchanged(self):
-        """128 characters is the vendor's documented maximum, not over it."""
-        query = "a " * 63 + "ab"
-        self.assertEqual(len(query), 128)
-        provider("s_q128", f"{self.base}/ok").search(query)
+        """10,000 characters is the vendor's documented maximum, not over it."""
+        query = "a " * 4999 + "ab"
+        self.assertEqual(len(query), 10000)
+        provider("s_q10000", f"{self.base}/ok").search(query)
         self.assertEqual(self.last_body()["query"], query)
 
     def test_query_over_cap_is_clamped_to_a_word_boundary(self):
-        query = "word " * 60
-        self.assertEqual(len(query), 300)
-        provider("s_q300", f"{self.base}/ok").search(query)
+        query = "word " * 2500
+        self.assertEqual(len(query), 12500)
+        provider("s_q12500", f"{self.base}/ok").search(query)
         sent = self.last_body()["query"]
-        self.assertLessEqual(len(sent), 128)
+        self.assertLessEqual(len(sent), 10000)
+        self.assertGreaterEqual(len(sent), 7500)
         self.assertTrue(query.startswith(sent), sent)
         self.assertTrue(sent.endswith("word"), sent)
-        self.assertNotEqual(sent, query[:128], "a boundary cut must be preferred over a hard cut")
+        self.assertNotEqual(sent, query[:10000],
+                            "a boundary cut must be preferred over a hard cut")
 
     def test_query_clamp_logs_one_warning(self):
-        query = "word " * 60
+        query = "word " * 2500
         mod = load_plugin("s_qlog", f"{self.base}/ok")
         with self.assertLogs(mod.__name__, level="WARNING") as captured:
             mod.DeepSeekWebSearchProvider().search(query)
         self.assertEqual(len(captured.records), 1)
         message = captured.records[0].getMessage()
-        self.assertIn("300", message)
-        self.assertIn("128", message)
+        self.assertIn("12500", message)
+        self.assertIn("10000", message)
 
     def test_query_without_spaces_hard_cuts(self):
-        query = "a" * 200
+        query = "a" * 12000
         provider("s_qhard", f"{self.base}/ok").search(query)
         sent = self.last_body()["query"]
-        self.assertEqual(len(sent), 128)
+        self.assertEqual(len(sent), 10000)
         self.assertTrue(query.startswith(sent))
 
     def test_clamp_counts_characters_not_bytes(self):
-        query = "\u00e9" * 200  # 200 characters, 400 UTF-8 bytes
+        query = "\u00e9" * 12000  # 12,000 characters, 24,000 UTF-8 bytes
         provider("s_qbytes", f"{self.base}/ok").search(query)
         sent = self.last_body()["query"]
-        self.assertEqual(len(sent), 128)
-        self.assertGreater(len(sent.encode("utf-8")), 128)
+        self.assertEqual(len(sent), 10000)
+        self.assertGreater(len(sent.encode("utf-8")), 10000)
+
+    def test_query_clamp_only_accepts_a_late_word_boundary(self):
+        """A space before 7,500 characters is ignored in favour of a hard cut."""
+        early = "a" * 7000 + " " + "b" * 4000
+        provider("s_qfloor_early", f"{self.base}/ok").search(early)
+        self.assertEqual(self.last_body()["query"], early[:10000])
+        Handler.requests.clear()
+        late = "a" * 7500 + " " + "b" * 4000
+        provider("s_qfloor_late", f"{self.base}/ok").search(late)
+        self.assertEqual(self.last_body()["query"], late[:7500])
 
     def test_empty_results_is_success(self):
         p = provider("s_null", f"{self.base}/shape_null")
@@ -619,6 +700,350 @@ class TestSearchContract(MockVendor):
         self.assertTrue(out["success"], out)
         self.assertEqual([hit["title"] for hit in out["data"]["web"]], ["Good"])
         self.assertEqual(out["data"]["web"][0]["position"], 1)
+
+
+# ── contract: image search ────────────────────────────────────────────────────
+class _ToolCtx:
+    def __init__(self, settings=None):
+        self.settings = dict(settings or {})
+        self.provider = None
+        self.tools = []
+
+    def get_config(self, key, default=None):
+        return self.settings.get(key, default)
+
+    def register_web_search_provider(self, provider):
+        self.provider = provider
+
+    def register_tool(self, **kwargs):
+        self.tools.append(kwargs)
+
+
+class TestImageSearchContract(MockVendor):
+    def _tool(self, name, prefix="/img", settings=None, api_key=DUMMY_KEY):
+        mod = load_plugin(name, f"{self.base}{prefix}", api_key)
+        ctx = _ToolCtx(settings)
+        mod.register(ctx)
+        tools = [t for t in ctx.tools if t.get("name") == "deepseek_image_search"]
+        self.assertEqual(len(tools), 1, "register() must register deepseek_image_search")
+        return mod, ctx, tools[0]
+
+    def _call(self, tool, params):
+        raw = tool["handler"](params)
+        self.assertIsInstance(raw, str)
+        return json.loads(raw)
+
+    def test_text_to_image_payload_and_mapping(self):
+        _, _, tool = self._tool("img_t2i")
+        out = self._call(tool, {"query": "red fox poster"})
+        self.assertTrue(out["success"], out)
+        self.assertEqual(self.last_body(),
+                         {"type": "text_to_image", "query": "red fox poster", "count": 5})
+        self.assertNotIn("image", self.last_body())
+        self.assertTrue(Handler.requests[-1]["path"].endswith(_URL))
+        self.assertEqual(out["data"]["type"], "text_to_image")
+        results = out["data"]["results"]
+        self.assertEqual(len(results), 2)
+        first, second = results
+        self.assertEqual(set(first), {
+            "position", "title", "url", "description", "image_url",
+            "thumbnail_url", "origin_url", "image_alt", "rerank_score",
+            "authority", "date", "site_name", "site_icon",
+        })
+        self.assertEqual(first["position"], 1)
+        self.assertEqual(first["title"], "Poster Result")
+        self.assertEqual(first["url"], "https://example.invalid/page/1")
+        self.assertEqual(first["description"], "Long summary")
+        self.assertEqual(first["image_url"], "https://image.example.invalid/opaque-token")
+        self.assertEqual(first["thumbnail_url"], "https://image.example.invalid/thumb-token")
+        self.assertEqual(first["origin_url"], "https://img.example.invalid/origin.png")
+        self.assertEqual(first["image_alt"], "Poster alt")
+        self.assertEqual(first["rerank_score"], 2.1)
+        self.assertEqual(first["authority"], 2)
+        self.assertEqual(first["date"], "2026-06-01T08:00:00+08:00")
+        self.assertEqual(first["site_name"], "Example Site")
+        self.assertEqual(first["site_icon"], "https://example.invalid/favicon.ico")
+        self.assertEqual(second["position"], 2)
+        self.assertEqual(second["description"], "Snippet only")
+        self.assertIsNone(second["thumbnail_url"])
+
+    def test_image_to_image_with_image_url(self):
+        _, _, tool = self._tool("img_url")
+        out = self._call(tool, {
+            "image_url": "https://img.example.invalid/query.png",
+            "query": "same style poster",
+        })
+        self.assertTrue(out["success"], out)
+        self.assertEqual(self.last_body(), {
+            "type": "image_to_image",
+            "query": "same style poster",
+            "count": 5,
+            "image": {"url": "https://img.example.invalid/query.png"},
+        })
+        self.assertEqual(out["data"]["type"], "image_to_image")
+
+    def test_image_to_image_with_base64_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "query.png"
+            data = b"\x89PNG\r\n\x1a\nfake-image-bytes"
+            path.write_bytes(data)
+            _, _, tool = self._tool("img_b64")
+            out = self._call(tool, {"image_path": str(path)})
+        self.assertTrue(out["success"], out)
+        body = self.last_body()
+        self.assertEqual(body["type"], "image_to_image")
+        self.assertNotIn("query", body)
+        self.assertEqual(set(body["image"]), {"base64"})
+        encoded = body["image"]["base64"]
+        self.assertFalse(encoded.startswith("data:"))
+        self.assertEqual(base64.b64decode(encoded), data)
+        self.assertEqual(out["data"]["type"], "image_to_image")
+
+    def test_both_image_arguments_are_refused_before_request(self):
+        _, _, tool = self._tool("img_both")
+        out = self._call(tool, {
+            "image_url": "https://img.example.invalid/query.png",
+            "image_path": "/tmp/also-an-image.png",
+        })
+        self.assertFalse(out["success"])
+        self.assertIn("mutually exclusive", out["error"])
+        self.assertEqual(Handler.requests, [])
+
+    def test_no_image_and_no_query_is_refused_before_request(self):
+        _, _, tool = self._tool("img_noquery")
+        for params in ({}, {"count": 3}, {"query": "   "}, {"query": ""}):
+            with self.subTest(params=params):
+                Handler.requests.clear()
+                out = self._call(tool, params)
+                self.assertFalse(out["success"])
+                self.assertEqual(Handler.requests, [])
+
+    def test_region_without_image_is_refused_before_request(self):
+        _, _, tool = self._tool("img_region_noimg")
+        out = self._call(tool, {
+            "query": "cat",
+            "region": {"x_min": 0.1, "y_min": 0.1, "x_max": 0.9, "y_max": 0.9},
+        })
+        self.assertFalse(out["success"])
+        self.assertIn("region", out["error"])
+        self.assertEqual(Handler.requests, [])
+
+    def test_region_bounds_are_refused_before_request(self):
+        bad_regions = [
+            {"x_min": -0.1, "y_min": 0.1, "x_max": 0.9, "y_max": 0.9},
+            {"x_min": 0.1, "y_min": 0.1, "x_max": 1.1, "y_max": 0.9},
+            {"x_min": 0.5, "y_min": 0.1, "x_max": 0.5, "y_max": 0.9},
+            {"x_min": 0.1, "y_min": 0.8, "x_max": 0.9, "y_max": 0.2},
+            {"x_min": 0.1, "y_min": 0.1, "x_max": 0.9},
+            {"x_min": 0.1, "y_min": 0.1, "x_max": "0.9", "y_max": 0.9},
+            {"x_min": 0.1, "y_min": 0.1, "x_max": True, "y_max": 0.9},
+            "not-an-object",
+        ]
+        _, _, tool = self._tool("img_region_bounds")
+        for index, region in enumerate(bad_regions):
+            with self.subTest(region=region):
+                Handler.requests.clear()
+                out = self._call(tool, {
+                    "image_url": "https://img.example.invalid/query.png",
+                    "region": region,
+                })
+                self.assertFalse(out["success"], index)
+                self.assertEqual(Handler.requests, [])
+
+    def test_missing_and_oversized_files_are_refused_before_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.png"
+            oversized = Path(tmp) / "oversized.bin"
+            with open(oversized, "wb") as fh:
+                fh.truncate(32 * 1024 * 1024 + 1)
+            _, _, tool = self._tool("img_files")
+            for path in (missing, oversized):
+                with self.subTest(path=str(path)):
+                    Handler.requests.clear()
+                    out = self._call(tool, {"image_path": str(path)})
+                    self.assertFalse(out["success"])
+                    self.assertEqual(Handler.requests, [])
+
+    def test_count_is_clamped_1_to_50(self):
+        _, _, tool = self._tool("img_count")
+        cases = [
+            ({}, 5),
+            ({"count": 0}, 1),
+            ({"count": -5}, 1),
+            ({"count": 1}, 1),
+            ({"count": 7}, 7),
+            ({"count": 50}, 50),
+            ({"count": 51}, 50),
+            ({"count": 999}, 50),
+        ]
+        for extra, expected in cases:
+            with self.subTest(extra=extra):
+                Handler.requests.clear()
+                out = self._call(tool, {"query": "q", **extra})
+                self.assertTrue(out["success"], out)
+                self.assertEqual(self.last_body()["count"], expected)
+
+    def test_query_is_clamped_at_10000(self):
+        _, _, tool = self._tool("img_qclamp")
+        exact = "x" * 10000
+        out = self._call(tool, {"query": exact})
+        self.assertTrue(out["success"], out)
+        self.assertEqual(self.last_body()["query"], exact)
+        long_query = "word " * 2500
+        Handler.requests.clear()
+        out = self._call(tool, {"query": long_query})
+        self.assertTrue(out["success"], out)
+        sent = self.last_body()["query"]
+        self.assertLessEqual(len(sent), 10000)
+        self.assertGreaterEqual(len(sent), 7500)
+        self.assertTrue(long_query.startswith(sent))
+        Handler.requests.clear()
+        out = self._call(tool, {
+            "image_url": "https://img.example.invalid/query.png",
+            "query": long_query,
+        })
+        self.assertTrue(out["success"], out)
+        self.assertLessEqual(len(self.last_body()["query"]), 10000)
+
+    def test_need_content_and_localization_settings_are_reused(self):
+        _, _, tool = self._tool("img_settings",
+                                settings={"need_content": True, "localization": "203.0.113.7"})
+        out = self._call(tool, {"query": "q"})
+        self.assertTrue(out["success"], out)
+        body = self.last_body()
+        self.assertIs(body.get("need_content"), True)
+        self.assertEqual(body.get("localization"), "203.0.113.7")
+        self.assertEqual(out["data"]["results"][0]["content"], [
+            {"type": "text", "text": "Page text"},
+            {"type": "image", "img_url": "https://img.example.invalid/segment.png",
+             "img_alt": "Segment"},
+        ])
+        Handler.requests.clear()
+        _, _, plain = self._tool("img_plain_settings")
+        out = self._call(plain, {"query": "q"})
+        self.assertTrue(out["success"], out)
+        self.assertNotIn("need_content", self.last_body())
+        self.assertNotIn("localization", self.last_body())
+        self.assertNotIn("content", out["data"]["results"][0])
+
+    def test_need_content_env_fallback_is_reused(self):
+        os.environ["DEEPSEEK_SEARCH_NEED_CONTENT"] = "1"
+        try:
+            _, _, tool = self._tool("img_nc_env")
+            out = self._call(tool, {"query": "q"})
+        finally:
+            os.environ.pop("DEEPSEEK_SEARCH_NEED_CONTENT", None)
+        self.assertTrue(out["success"], out)
+        self.assertIs(self.last_body().get("need_content"), True)
+        self.assertIn("content", out["data"]["results"][0])
+
+    def test_null_image_url_maps_to_none(self):
+        _, _, tool = self._tool("img_nullurl", prefix="/img_nullurl")
+        out = self._call(tool, {"query": "q"})
+        self.assertTrue(out["success"], out)
+        hit = out["data"]["results"][0]
+        self.assertIsNone(hit["image_url"])
+        self.assertIsNone(hit["thumbnail_url"])
+        self.assertEqual(hit["origin_url"], "https://img.example.invalid/orig.png")
+        self.assertEqual(hit["image_alt"], "Alt text")
+        self.assertEqual(hit["description"], "Only snippet")
+        self.assertEqual(hit["position"], 1)
+
+    def test_malformed_row_is_skipped(self):
+        _, _, tool = self._tool("img_malformed", prefix="/img_malformed")
+        out = self._call(tool, {"query": "q"})
+        self.assertTrue(out["success"], out)
+        results = out["data"]["results"]
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["title"], "Good")
+        self.assertEqual(results[0]["position"], 1)
+
+    def test_non_list_and_missing_results_are_errors(self):
+        for index, prefix in enumerate(("/img_nonlist", "/img_missing")):
+            with self.subTest(prefix=prefix):
+                # clear the handler registry for each freshly loaded module
+                mod, _, tool = self._tool(f"img_shape_{index}", prefix=prefix)
+                out = self._call(tool, {"query": "q"})
+                self.assertFalse(out["success"])
+                self.assertIn("DeepSeek image search failed:", out["error"])
+                self.assertEqual(len(Handler.requests), 1)
+                Handler.requests.clear()
+
+    def test_empty_results_is_success(self):
+        _, _, tool = self._tool("img_empty", prefix="/img_empty")
+        out = self._call(tool, {"query": "q"})
+        self.assertEqual(out, {
+            "success": True,
+            "data": {"type": "text_to_image", "results": []},
+        })
+
+    def test_upstream_400_content_risk_becomes_error_envelope(self):
+        _, _, tool = self._tool("img_risk", prefix="/img_risk")
+        out = self._call(tool, {"query": "q"})
+        self.assertFalse(out["success"])
+        self.assertIn("HTTP 400", out["error"])
+        self.assertIn("Content Exists Risk", out["error"])
+        self.assertEqual(len(Handler.requests), 1)
+
+    def test_echoed_type_mismatch_is_error(self):
+        _, _, tool = self._tool("img_mismatch", prefix="/img_mismatch")
+        out = self._call(tool, {"query": "q"})
+        self.assertFalse(out["success"])
+        self.assertIn("type", out["error"].lower())
+        self.assertEqual(len(Handler.requests), 1)
+
+    def test_handler_never_raises(self):
+        _, _, tool = self._tool("img_safe")
+        for bad in (None, 42, "not a dict", {"query": 123}, {"count": "abc"},
+                    {"image_url": "ftp://example.invalid/a.png"},
+                    {"query": "q", "region": "nope"}):
+            with self.subTest(bad=bad):
+                raw = tool["handler"](bad)
+                self.assertIsInstance(raw, str)
+                parsed = json.loads(raw)
+                self.assertIsInstance(parsed, dict)
+                self.assertFalse(parsed["success"])
+                self.assertTrue(parsed["error"])
+        Handler.requests.clear()
+        out = self._call_kwargs(tool, {"query": "q"}, session_id="sess")
+        self.assertTrue(out["success"], out)
+
+    def _call_kwargs(self, tool, params, **kwargs):
+        raw = tool["handler"](params, **kwargs)
+        self.assertIsInstance(raw, str)
+        return json.loads(raw)
+
+    def test_missing_key_returns_an_error_string(self):
+        _, _, tool = self._tool("img_nokey", api_key="")
+        self.assertFalse(tool["check_fn"]())
+        raw = tool["handler"]({"query": "cat"})
+        self.assertIsInstance(raw, str)
+        out = json.loads(raw)
+        self.assertFalse(out["success"])
+        self.assertIn("DEEPSEEK_API_KEY", out["error"])
+        self.assertEqual(Handler.requests, [])
+
+    def test_register_registers_both_provider_and_tool(self):
+        mod, ctx, tool = self._tool("img_register")
+        self.assertIsNotNone(ctx.provider)
+        self.assertEqual(ctx.provider.name, "deepseek")
+        self.assertEqual(tool["name"], "deepseek_image_search")
+        self.assertEqual(tool["toolset"], "deepseek_search")
+        self.assertEqual(tool["requires_env"], ["DEEPSEEK_API_KEY"])
+        self.assertEqual(tool["emoji"], "🖼️")
+        self.assertTrue(tool["description"])
+        schema = tool["schema"]
+        self.assertIsInstance(schema, dict)
+        self.assertEqual(schema["name"], "deepseek_image_search")
+        self.assertTrue(schema["description"])
+        params = schema["parameters"]
+        self.assertEqual(params["type"], "object")
+        self.assertEqual(set(params["properties"]),
+                         {"query", "image_url", "image_path", "region", "count"})
+        self.assertEqual(params["properties"]["count"]["default"], 5)
+        self.assertTrue(callable(tool["handler"]))
+        self.assertTrue(callable(tool["check_fn"]))
+        self.assertIs(tool["check_fn"](), True)
 
 
 # ── contract: extract ─────────────────────────────────────────────────────────
