@@ -7,10 +7,11 @@
 [![Hermes Agent plugin](https://img.shields.io/badge/Hermes-Agent%20plugin-8A63D2.svg)](https://github.com/NousResearch/hermes-agent)
 [![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
 
-Wires DeepSeek's [Search & Fetch APIs](https://api-docs.deepseek.com/guides/search/) into [Hermes Agent](https://hermes-agent.nousresearch.com/docs)'s `web_search` and `web_extract`. One file, no dependencies, and the invariants that would otherwise fail silently are pinned by the tests in `tests/`.
+Wires DeepSeek's [Search & Fetch APIs](https://api-docs.deepseek.com/guides/search/) into [Hermes Agent](https://hermes-agent.nousresearch.com/docs)'s `web_search` and `web_extract`, and registers a `deepseek_image_search` tool for the Search API's text-to-image and image-to-image modes. One file, no dependencies, and the invariants that would otherwise fail silently are pinned by the tests in `tests/`.
 
 - **Search** — `POST /v1/tools/search` → ranked hits with `title`, `url`, `description`, `position`, plus the vendor's quality, freshness and provenance signals: `rerank_score` (0–3; ≥1.5 is high quality), `authority` (0–4; `-1` unknown, ≥3 authoritative), `date` (RFC 3339 UTC), `site_name` and `site_icon` — all five are `null` when the vendor omits them
 - **Fetch** — `POST /v1/tools/fetch` → Markdown per URL as `title` + `content`, with the vendor's punctuation escaping reversed so headings, links and tables arrive as Markdown instead of literal `\#` / `\[`
+- **Image search** — the `deepseek_image_search` tool posts `text_to_image` (text query) or `image_to_image` (`image_url` or a local `image_path`, optional `query` and crop `region`) to `POST /v1/tools/search` → image hits with `image_url`, `thumbnail_url`, `origin_url`, `image_alt` and the same quality/freshness signals
 - **Your key, your account** — the plugin's calls go to `api.deepseek.com` and nowhere else; nothing is proxied, nothing phones home (Hermes' optional keyless rescue is a separate, upstream call — see the security section)
 
 ## At a glance
@@ -19,9 +20,9 @@ Wires DeepSeek's [Search & Fetch APIs](https://api-docs.deepseek.com/guides/sear
 |---|---|
 | Plugin name | `deepseek-search-fetch` |
 | Registered provider | `deepseek` — the value `web.search_backend` / `web.extract_backend` hold |
-| Kind | `backend` — registers one web provider: no tools, no hooks |
+| Kind | `backend` — registers one web provider and one tool (`deepseek_image_search`); no hooks |
 | Dependencies | none beyond the standard library and the `httpx` Hermes already ships |
-| Tests | 118 stdlib unit + contract tests, 11 Hypothesis property tests — offline, keyless, unbilled — plus `dsweb-integration.py`, 22 checks against a real Hermes install |
+| Tests | 141 stdlib unit + contract tests, 11 Hypothesis property tests — offline, keyless, unbilled — plus `dsweb-integration.py`, 22 checks against a real Hermes install |
 | Licence | MIT |
 | Affiliation | Community plugin by Jason Swindle. **Not affiliated with DeepSeek.** DeepSeek is a trademark of its owner; this is an independent client. |
 
@@ -89,16 +90,42 @@ That removes the DeepSeek pins and returns those keys to Hermes' default/autodet
 ## How it works
 
 - Hermes resolves the provider from `web.search_backend` / `web.extract_backend` (falling back to `web.backend`, then its own preference walks). This plugin registers the name `deepseek`.
-- `search()` posts `{query, count}`, plus `need_content: true` when the `need_content` setting (or, unset, `DEEPSEEK_SEARCH_NEED_CONTENT`) is on, and `localization` when the setting holds an IP. The query is forwarded verbatim up to the vendor's 128-character cap — a longer query is clamped client-side at a word boundary (see [Limits](#costs-limits-and-behaviour)) — so DeepSeek's documented query operators (`site:`, `-site:`, `lang:`, `after:`, `before:`, quoted phrases and excluded terms) pass through untouched; the plugin otherwise only replaces unpaired surrogates. It maps `results[]` into Hermes' hit shape, preferring each result's `summary` and falling back to `snippet`. Every hit also carries the vendor's `rerank_score`, `authority`, `date`, `site_name` and `site_icon` (`None` when the vendor omits them), so a result set can be filtered and attributed before anything is fetched. With the opt-in on, each hit carries the page's `content` as clean Markdown too.
+- `search()` posts `{query, count}`, plus `need_content: true` when the `need_content` setting (or, unset, `DEEPSEEK_SEARCH_NEED_CONTENT`) is on, and `localization` when the setting holds an IP. The query is forwarded verbatim up to the vendor's 10,000-character cap — a longer query is clamped client-side, cutting at a word boundary only when it keeps at least 7,500 characters (see [Limits](#costs-limits-and-behaviour)) — so DeepSeek's documented query operators (`site:`, `-site:`, `lang:`, `after:`, `before:`, quoted phrases and excluded terms) pass through untouched; the plugin otherwise only replaces unpaired surrogates. It maps `results[]` into Hermes' hit shape, preferring each result's `summary` and falling back to `snippet`. Every hit also carries the vendor's `rerank_score`, `authority`, `date`, `site_name` and `site_icon` (`None` when the vendor omits them), so a result set can be filtered and attributed before anything is fetched. With the opt-in on, each hit carries the page's `content` as clean Markdown too.
 - `extract()` posts `{url}` **one URL per call** (the endpoint is single-URL), so multi-URL extracts run sequentially and preserve input order. Each entry carries `title`, `content`, `raw_content` and `metadata.sourceURL`, with **both** content fields holding the unescaped Markdown (see below). A bare string is treated as one URL and a non-iterable as one entry, so a caller mistake cannot cause a raise or a fetch per character.
+- `deepseek_image_search` posts `{type, query, count, image?, need_content?, localization?}` to the same Search endpoint, choosing `type: text_to_image` when no image is supplied and `type: image_to_image` when `image_url` or `image_path` is supplied. It verifies that the response's echoed `type` matches what was requested (a mismatch is an error rather than silently returning text-search results), checks `results` is a list, and maps image hits under the same names as search plus `image_url`, `thumbnail_url`, `origin_url` and `image_alt`. With `need_content` on it passes the vendor's interleaved text/image `content` array through unchanged. The tool is gated by `check_fn` on the key resolving (no network call), and its handler always returns a JSON string and never raises.
 - Failures never raise: a bad call returns an error envelope (or a per-entry `error`), which is exactly what lets Hermes' rescue logic see it and fall over to the free ring.
 - `is_available()` is an environment check only — Hermes calls it on every `hermes tools` paint, so it must never touch the network. A profile-scoped secret refusal from `get_provider_env` is reported as unavailable/error, not raised.
 
+## Image search (`deepseek_image_search`)
+
+The tool exposes DeepSeek's image search on `POST /v1/tools/search` in two modes:
+
+- **`text_to_image`** — no image argument, `query` required. The request sends `type: "text_to_image"`, `query`, `count` and the reused settings; it never sends an `image` key (the vendor returns HTTP 400 if `image` accompanies `text_to_image`).
+- **`image_to_image`** — supply exactly one of `image_url` or `image_path`, with an optional auxiliary `query` and an optional crop `region`. The request sends `type: "image_to_image"` and `image` as `{"url": ...}` or `{"base64": ...}` (plus `image.region` when given). `image_url` and `image_path` are mutually exclusive, and supplying both is refused locally before any HTTP request.
+
+| Argument | Type | Default | Rule |
+|---|---|---|---|
+| `query` | string | none | Required for `text_to_image`; optional auxiliary query for `image_to_image`. UTF-8 sanitised and clamped to 10,000 characters (same boundary rule as text search), and must not be all whitespace. |
+| `image_url` | string | none | Sent as `image.url`. Must be an `http` or `https` URL with a host, no username or password, at most 8,192 characters. |
+| `image_path` | string | none | Local file read and sent as `image.base64` with no `data:` prefix. Must exist and be at most 32 MiB decoded. |
+| `region` | object | whole image | Four numbers in `[0, 1]`: `x_min`, `y_min`, `x_max`, `y_max`. Only valid with an image; requires `x_max > x_min` and `y_max > y_min`. |
+| `count` | integer | 5 | Clamped to 1–50. |
+
+`region` is sent inside `image` (the vendor's `image.region`). The tool reuses the existing `need_content` and `localization` settings: `need_content: true` only when that setting (or, unset, `DEEPSEEK_SEARCH_NEED_CONTENT`) is on, and `localization` only when the setting holds a valid IP address. There are no new settings keys.
+
+**Hit mapping.** Each result carries `position`, `title`, `url` (the page URL), `description` (preferring `summary`, falling back to `snippet`), `image_url` (`image.url`, which may be `null`), `thumbnail_url` (`image.thumbnail_url`, which may be `null`), `origin_url` (`image.originurl`), `image_alt` (`image.image_alt`), `rerank_score`, `authority`, `date`, `site_name` and `site_icon`. With `need_content` on, `content` is passed through as the vendor's ordered array of `{"type": "text", ...}` / `{"type": "image", ...}` segments. A malformed row (not an object) is skipped without discarding the other hits; an empty `results` array is a success; a non-list (or missing) `results`, a wrong echoed `type`, or an upstream HTTP 400 such as `Content Exists Risk` becomes an error envelope. The handler never raises and returns a JSON string in every case.
+
+**Vendor limits.** Supported image formats are JPEG, PNG, GIF (first frame) and WebP; dimensions are 10 to 8192 px per side; the query image is at most 32 MiB (`image.base64` decoded, or `image.url` fetched by DeepSeek); `image.url` is at most 8,192 characters; the request body is at most 48 MiB.
+
+**Image links expire after 7 days.** `image_url` and `thumbnail_url` are temporary links served by DeepSeek's image service, usable directly without an API key and not billed. An expired link returns HTTP `410`; an invalid or modified link returns HTTP `404`. The link format is not part of the API contract: treat each link as an opaque string and do not parse or rewrite it — run the search again for fresh links.
+
+**Price and quota.** Image search shares the Search API's **$0.75 per 1,000 successful requests** price and its **100 QPS** account quota with text search. Only a request that returns HTTP 200 with a non-empty `results` array is billed; failed requests (including invalid/unavailable query images), empty results and timeouts are free.
+
 ## Costs, limits and behaviour
 
-**Billing.** DeepSeek bills **$0.75 per 1,000 successful requests**; failed calls, empty results and timeouts are free. At that rate a 50-call research day is about $0.04, and a thousand calls is 75 cents. Rates change — check DeepSeek's pricing page — and check your own usage with `GET https://api.deepseek.com/user/balance`. **No per-call figure of our own is published here:** the account this plugin was developed against also carries other traffic, so a balance delta cannot be attributed to these calls.
+**Billing.** DeepSeek bills text and image search at **$0.75 per 1,000 successful requests** (and Fetch at the same per-1,000 rate); failed calls, empty results and timeouts are free. At that rate a 50-call research day is about $0.04, and a thousand calls is 75 cents. Rates change — check DeepSeek's pricing page — and check your own usage with `GET https://api.deepseek.com/user/balance`. **No per-call figure of our own is published here:** the account this plugin was developed against also carries other traffic, so a balance delta cannot be attributed to these calls.
 
-**Limits.** The API caps a query at **128 characters**. The plugin clamps a longer query client-side before sending: it cuts at the last space inside the first 128 characters when that still leaves at least 96 characters, and hard-cuts at 128 otherwise, logging one warning that names the original and sent lengths. A too-long query is therefore never sent as-is and never earns the vendor's HTTP 400 (which would be free but would fall over to the keyless ring, losing the vendor-only hit signals). `limit` is clamped to **1–50**; Hermes' tool schema allows up to 100, so a request above 50 returns 50. The official guide (checked 2026-10-29) lists **100 QPS for Search and 25 QPS for Fetch** per account, with a per-domain cap on Fetch. Those documented caps were raised from **5/5** around 2026-10-19 (the archived 2026-10-18 guide says 5/5), so the earlier QPS-5 429 predates the raise rather than reflecting a lower per-account ceiling. HTTP 408, 429 and any 5xx are retried up to twice on that same call: the waits are 1s and then 2s, each plus up to 0.25s of jitter. The **40 s budget bounds scheduling, not a single attempt** — a retry is only scheduled when the attempt it schedules still fits, so a slow 5xx can end at its own 30 s timeout but the call will not spend a further 30 s attempt past the budget. A `Retry-After` in seconds is honoured whenever the call can afford the wait, replacing that attempt's wait entirely; when it asks for more time than the budget has left, the call stops retrying rather than waiting less than the server asked. (An HTTP-date, zero or a negative value is ignored and the backoff stands. DeepSeek sent **no `Retry-After`** on the live 429s below; the handling is defensive.) A 402 is sent once and tells you to top up the account. Every other 4xx is sent once. Whatever still fails comes back as an error envelope, which Hermes can rescue from the free ring.
+**Limits.** The API caps a query at **10,000 characters** (for text search and image search alike). The plugin clamps a longer query client-side before sending: it cuts at the last space inside the first 10,000 characters when that still leaves at least 7,500 characters, and hard-cuts at 10,000 otherwise, logging one warning that names the original and sent lengths. A too-long query is therefore never sent as-is and never earns the vendor's HTTP 400 (which would be free but would fall over to the keyless ring, losing the vendor-only hit signals). `limit` (and the image tool's `count`) is clamped to **1–50**; Hermes' tool schema allows up to 100, so a request above 50 returns 50. The official guide (checked 2026-10-29; image search added 2026-12-26) lists **100 QPS for Search and 25 QPS for Fetch** per account, with a per-domain cap on Fetch; text and image search share the Search quota. Those documented caps were raised from **5/5** around 2026-10-19 (the archived 2026-10-18 guide says 5/5), so the earlier QPS-5 429 predates the raise rather than reflecting a lower per-account ceiling. HTTP 408, 429 and any 5xx are retried up to twice on that same call: the waits are 1s and then 2s, each plus up to 0.25s of jitter. The **40 s budget bounds scheduling, not a single attempt** — a retry is only scheduled when the attempt it schedules still fits, so a slow 5xx can end at its own 30 s timeout but the call will not spend a further 30 s attempt past the budget. A `Retry-After` in seconds is honoured whenever the call can afford the wait, replacing that attempt's wait entirely; when it asks for more time than the budget has left, the call stops retrying rather than waiting less than the server asked. (An HTTP-date, zero or a negative value is ignored and the backoff stands. DeepSeek sent **no `Retry-After`** on the live 429s below; the handling is defensive.) A 402 is sent once and tells you to top up the account. Every other 4xx is sent once. Whatever still fails comes back as an error envelope, which Hermes can rescue from the free ring.
 
 **429s, observed live (2026-10-19).** A 30-request same-domain Fetch burst produced three 429s whose body said `Your current QPS: 25` — matching the guide — with no `Retry-After` header. The 2026-10-18 QPS-5 observation predates the documented 5→25/100 raise, so it is not evidence of a lower account ceiling. In a separate 40-request concurrent `extract()` burst, 13 calls hit a real 429 and **all 40 recovered on the first 1s+jitter retry** (observed sleeps 1.03–1.21s). These probes were run by hand against a real key, never in CI.
 
@@ -119,7 +146,7 @@ A multi-URL extract stops starting requests at the **effective deadline** (the `
 
 - The API key is read through Hermes' provider env helper (`get_provider_env`), is **never logged**, and the vendor's error text is truncated to 300 characters. The HTTP status, the 402 top-up sentence and a retry suffix are written after that cap. A profile-scoped refusal (`UnscopedSecretError`) becomes an unavailable/error result, never a traceback and never another profile's key.
 - `DEEPSEEK_BASE_URL` exists for tests and is **validated**: only the exact origin `https://api.deepseek.com` (https, no userinfo, port 443/absent, no path/query/fragment) or a loopback host (`127.0.0.1`, `localhost`, `::1`) is accepted. Another host, plaintext to the real host, link-local addresses, userinfo tricks, suffix lookalikes, malformed values and non-http(s) schemes are refused with a warning, and the default endpoint is used instead. The warning names only the scheme/host, never the raw value, which could carry a credential. A freely redirectable base URL would hand the bearer key to whoever set the variable, so there is deliberately **no escape hatch** — anyone who can set one variable can set two.
-- No file I/O in the plugin's own code, no subprocesses, no dynamic imports, no telemetry. Two outbound endpoints, both on `api.deepseek.com`; key resolution itself goes through Hermes' config/.env layer.
+- No subprocesses, no dynamic imports, no telemetry. The only local file read is the `image_path` file explicitly passed to `deepseek_image_search` (sent as base64 to the Search endpoint); nothing else reads local files. Two outbound endpoints, both on `api.deepseek.com`; key resolution itself goes through Hermes' config/.env layer.
 - Like every Hermes web provider it runs inside the plugin host with the agent's environment. Treat installing any plugin as running code with your credentials. Hermes' keyless rescue, if enabled, is an upstream call that may send a failed query/URL to the free ring.
 
 ## FAQ
@@ -136,8 +163,8 @@ An expired/revoked key returns HTTP 401 (auth) and the plugin surfaces it as an 
 **Does it send anything anywhere else?**
 The plugin's own calls go to `api.deepseek.com` only — no analytics, no telemetry, no update check. If a call fails and Hermes' keyless rescue is enabled, Hermes (not the plugin) may send that query or those URLs to the free ring providers; disable `web.keyless_rescue` if that matters to you. The plugin cannot move its own code, by design.
 
-**What happens to a query over 128 characters?**
-DeepSeek's API caps a query at 128 characters. The plugin clamps a longer one client-side before sending — cut at the last space inside the first 128 characters when that still leaves at least 96, otherwise a hard cut at 128 — and logs one warning naming the original and sent lengths. It is never sent as-is, so it cannot earn the vendor's (free) HTTP 400 and fall over to the keyless ring; nothing else about the query is rewritten, and unpaired surrogates still become U+FFFD.
+**What happens to a query over 10,000 characters?**
+DeepSeek's API caps a query at 10,000 Unicode characters. The plugin clamps a longer one client-side before sending — cut at the last space inside the first 10,000 characters when that still leaves at least 7,500 characters, otherwise a hard cut at 10,000 — and logs one warning naming the original and sent lengths. It is never sent as-is, so it cannot earn the vendor's (free) HTTP 400 and fall over to the keyless ring; nothing else about the query is rewritten, and unpaired surrogates still become U+FFFD.
 
 **Can I use the API without Hermes?**
 Yes — the endpoints are plain HTTP with a bearer key, and this provider is a thin wrapper. See the API docs linked at the top.
@@ -154,8 +181,8 @@ The plugin declares its own settings, so they appear in Hermes' plugin form (Des
 
 | Setting | Type | Default | Effect |
 |---|---|---|---|
-| `need_content` | boolean | off | Sends `need_content: true`: every search hit carries its page text as clean Markdown. Costs kilobytes per result — typically a few KB, with a measured 20,176-character outlier — so a `limit` of 5 can reach tens of KB of context. |
-| `localization` | string | empty | An IP address the Search API localises results to. Empty sends nothing; a value that is not an IP is ignored with a warning rather than sent and billed as a 400. A query already in the search cache keeps its old localization until the TTL expires too. |
+| `need_content` | boolean | off | Sends `need_content: true`: every search hit carries its page text as clean Markdown, and `deepseek_image_search` hits carry the vendor's interleaved text/image `content` array. Costs kilobytes per result — typically a few KB, with a measured 20,176-character outlier — so a `limit` of 5 can reach tens of KB of context. |
+| `localization` | string | empty | An IP address the Search API localises results to (text and image search alike). Empty sends nothing; a value that is not an IP is ignored with a warning rather than sent and billed as a 400. A query already in the search cache keeps its old localization until the TTL expires too. |
 | `extract_deadline` | integer | 110 | Upper bound on the seconds one multi-URL `extract()` may spend; clamped to 5–115 and additionally to `web.extract_timeout − 1.5 s` when that public setting is readable. |
 
 A setting is read on every search, and Hermes' config cache is keyed on the config file's signature, so a change lands on the **next search** — no session restart. One caveat: Hermes caches successful search responses for `web.cache_ttl_minutes` (20 by default) against the query, so a query already answered before the change keeps its old shape/localization until that entry expires.
@@ -180,10 +207,10 @@ Offline, keyless and unbilled: a loopback mock server stands in for the vendor, 
 
 ```bash
 # stdlib-unittest tier (no Hypothesis; needs httpx, which Hermes ships) —
-# 119 tests (118 + a skip placeholder)
+# 142 tests (141 + a skip placeholder)
 python -m unittest discover -s tests
 
-# Full tier, adding the Hypothesis property tests — 129 tests
+# Full tier, adding the Hypothesis property tests — 152 tests
 uv venv .venv-dev
 uv pip install --python .venv-dev/bin/python -r requirements-dev.txt
 .venv-dev/bin/python -m unittest discover -s tests
@@ -221,9 +248,9 @@ python dsweb-live-accept.py --spend
 It proves a live search returns hits with the vendor's signals, that `need_content` really returns
 page text and that search content is clean Markdown at the wire, that `localization` is accepted
 rather than rejected as an unknown field, that the fetch endpoint's **raw** body is backslash-escaped
-and the plugin turns it back into headings/links, and that a query over 128 characters is clamped
+and the plugin turns it back into headings/links, and that a query over 10,000 characters is clamped
 client-side and accepted rather than sent as-is (the vendor's own HTTP 400 is therefore no longer
-reachable through the plugin; the 128-character cap itself is pinned by the unit tier). The
+reachable through the plugin; the 10,000-character cap itself is pinned by the unit tier). The
 raw-response capture is what makes the unescape check falsifiable; asserting after the transform
 would pass on a no-op.
 
