@@ -1,8 +1,6 @@
 # AGENTS.md
 
-Hermes Agent plugin: routes the agent's `web_search` / `web_extract` tools through
-DeepSeek's Search & Fetch APIs (`POST api.deepseek.com/v1/tools/{search,fetch}`).
-Single-file plugin. Nothing here is loaded outside Hermes; the tests load it directly.
+Hermes Agent plugin: routes the agent's `web_search` / `web_extract` tools through DeepSeek's Search & Fetch APIs (`POST api.deepseek.com/v1/tools/{search,fetch}`) and registers a `deepseek_image_search` tool for the Search API's `text_to_image` and `image_to_image` modes. Single-file plugin. Nothing here is loaded outside Hermes; the tests load it directly.
 
 ## Commands
 
@@ -55,9 +53,7 @@ suite or run it routinely. The documented QPS was 5/5 on 2026-10-18 and 100/25 b
 2026-10-19 Fetch 429 matched 25. Do not describe the old 5 as account variance — it predates the raise.
 
 Vendor assumptions that no mock can pin:
-- The vendor **ignores unknown request-body fields**, so a silent field rename would return 200 with
-  default behaviour rather than an error. Only the live acceptance can catch that; keep its
-  assertions on actual values (signals, content, escaping), not just `success`.
+- The vendor **ignores unknown request-body fields**, so a silent field rename would return 200 with default behaviour rather than an error. The image tool makes that visible by rejecting an echoed `type` that does not match the requested type; the live acceptance still checks actual values (signals, content, escaping), not just `success`.
 - Fetch content's backslash escaping is **undocumented** and unversioned. `dsweb-live-accept.py`
   captures the raw body and asserts the escape before the plugin reverses it; that raw-wire check is
   the tripwire. Do not replace the unescaper with a heuristic — a wrong heuristic corrupts valid
@@ -65,12 +61,7 @@ Vendor assumptions that no mock can pin:
 - Search content being clean Markdown and `Content-Encoding: gzip` are likewise live observations,
   not documented promises.
 
-Falsification check (do this when you touch the sanitizer, unescaper, guard, key path, deadline, or
-response mapping): make a copy of the plugin with the relevant guard neutered — `_utf8_safe` to
-`return text`, `_unescape_markdown` to `return text`, `_api_key` to `return os.environ.get(...)`,
-`_safe_base` to `return raw`, the `_extract_deadline` clamp to `return value`, or `_request` back to
-`httpx.post` — run the suite with `DEEPSEEK_PLUGIN_PATH=<copy>`, and confirm it goes **red**. A suite
-that stays green against a broken copy proves nothing.
+Falsification check (do this when you touch the sanitizer, unescaper, guard, key path, deadline, response mapping, or image-search validation): make a copy of the plugin with the relevant guard neutered (`_utf8_safe` to `return text`, `_unescape_markdown` to `return text`, `_api_key` to `return os.environ.get(...)`, `_safe_base` to `return raw`, the `_extract_deadline` clamp to `return value`, `_request` back to `httpx.post`, the image `search_type` selection to always send `text_to_image`, or `_SEARCH_QUERY_MAX` back to 128), run the suite with `DEEPSEEK_PLUGIN_PATH=<copy>`, and confirm it goes **red**. A suite that stays green against a broken copy proves nothing.
 
 ## Invariants — these are pinned by tests
 
@@ -82,6 +73,9 @@ that stays green against a broken copy proves nothing.
   exception out of `search()`. The reader is called per search, so a change lands on the next call
   without a restart. With the opt-in on, each hit also carries `content` — the page text, which the
   search endpoint returns as clean Markdown.
+- Text search and image search both clamp `query` at 10,000 Unicode characters (`_SEARCH_QUERY_MAX`): a longer query is cut at the last space inside the first 10,000 only when that keeps at least 7,500 characters (`_QUERY_CUT_FLOOR`), otherwise hard-cut at 10,000, with one warning naming the original and sent lengths. The clamp counts characters, not bytes.
+- `deepseek_image_search` posts `type: text_to_image` with `{query, count}` and never an `image` key when no image is given, and `type: image_to_image` with `image: {url}` or `image: {base64}` (no `data:` prefix) when `image_url` or `image_path` is given. Both image arguments at once, neither image nor query for text mode, `region` without an image, out-of-range region bounds (`x_max > x_min`, `y_max > y_min`), a missing file and a file over 32 MiB are all refused locally before any HTTP request. `image_url` requires http/https with a host and no userinfo and is capped at 8,192 characters; `image_path` reads at most 32 MiB; `count` is clamped 1-50.
+- The image handler checks the response's echoed `type` equals the type requested, requires `results` to be a list, maps hits with null-safe `image_url`, `thumbnail_url`, `origin_url` and `image_alt` beside the text-search fields, passes the vendor's interleaved text/image `content` array through only when `need_content` is on, and returns a JSON string for every outcome without raising. Its `check_fn` only checks that the key resolves; it never touches the network.
 - `extract()` returns a **bare list** of entry dicts (`url`, `title`, `content`,
   `raw_content`, `metadata`, or `error` per entry) — *not* the
   `{"success": …, "data": […]}` envelope the Hermes docs show elsewhere. The bundled
@@ -157,9 +151,7 @@ that stays green against a broken copy proves nothing.
 
 ## Layout and naming
 
-- `__init__.py` — the entire plugin. `plugin.yaml` — manifest (`kind: backend`,
-  `provides_web_providers: [deepseek]`, `requires_hermes: ">=0.22.0"`,
-  `config_keys: [web.extract_timeout]`; the catalog entry carries the same floor).
+- `__init__.py` — the entire plugin. `plugin.yaml` is the manifest (`kind: backend`, `provides_web_providers: [deepseek]`, `provides_tools: [deepseek_image_search]`, `requires_hermes: ">=0.22.0"`, `config_keys: [web.extract_timeout]`; the catalog entry carries the same floor). `register()` registers the web provider and, when the host exposes `ctx.register_tool`, the `deepseek_image_search` tool on toolset `deepseek_search`.
 - `docs/` — brand assets only (`logo.png` 512×512, `banner.png` 1200×600 for the catalog card's
   2:1 `image` field, `social-preview.png` 1280×640 for GitHub's link-unfurl card). `logo.png` and
   `banner.png` carry **transparency outside the badge** on purpose: one file then reads correctly on
@@ -173,8 +165,7 @@ that stays green against a broken copy proves nothing.
   *registered provider* name is `deepseek` — that second one is what users put in
   `web.search_backend`, and it stays bare because that is how Hermes names web
   providers (tavily, exa, firecrawl).
-- Consumers of the plugin's API: Hermes' web dispatcher (`tools/web_tools.py`,
-  `web_tools_extract.py`, `web_tools_rescue.py` upstream) plus this repo's tests.
+- Consumers of the plugin's API: Hermes' web dispatcher (`tools/web_tools.py`, `web_tools_extract.py`, `web_tools_rescue.py` upstream), Hermes' tool registry and model tool loop for `deepseek_image_search`, plus this repo's tests.
 - Human-facing docs live in README.md; the catalog rules this repo must satisfy are in
   `NousResearch/hermes-agent` → `plugin-catalog/README.md`. Read them before proposing
   a catalog change; they are enforced by review, not by CI here.
