@@ -30,7 +30,7 @@ In scope for this repository:
   code execution, file access, or a crash that outlives the call. Response text is repaired
   for UTF-8/JSON serialization and a malformed result row is skipped rather than fatal.
 - Malformed input handling — an unpaired surrogate, a 100 kB query, a `None`/string/scalar URL: the plugin returns a search error envelope or a per-entry `error` in the extract list, never raises or hangs. A trickling body is aborted by a wall-clock deadline.
-- Image search input handling — `image_path` reads only the exact path passed and at most 32 MiB of it, then uploads the bytes base64-encoded to `api.deepseek.com`; `image_url` is accepted only as http/https with a host and no userinfo (at most 8,192 characters); `region`, `count` and `query` bounds are validated locally; a hostile or malformed response becomes an error envelope without raising. The plugin does not restrict which local file `image_path` names or check its magic bytes, so passing a path is consent to send that file's bytes to DeepSeek.
+- Image search input handling — `deepseek_image_search` accepts `image_url` only (http/https with a host and no userinfo, at most 8,192 characters; DeepSeek fetches the URL server-side); a local `image_path` argument is refused before any request and the plugin reads no local files, so there is no `image.base64` upload path. `region`, `count` and `query` bounds are validated locally; a hostile or malformed response becomes an error envelope without raising.
 
 Out of scope here (report upstream instead):
 
@@ -45,7 +45,7 @@ Out of scope here (report upstream instead):
 
 - Runtime imports are the standard library, the `httpx` Hermes already ships, and the public
   `hermes_cli.config` module read (guarded) for `web.extract_timeout`.
-- No `eval`, `exec`, dynamic imports, or subprocesses. The only local file I/O is `deepseek_image_search`'s `image_path`: it reads the path the caller passed (up to 32 MiB) and sends the bytes base64-encoded to `api.deepseek.com`; key resolution goes through Hermes' config/.env layer.
+- No `eval`, `exec`, dynamic imports, subprocesses, or local file I/O: the plugin opens no files; `deepseek_image_search` sends only an `image_url` (DeepSeek fetches it) and refuses a local `image_path`. Key resolution goes through Hermes' config/.env layer.
 - Requests go to `api.deepseek.com` only — two endpoints, bearer auth, TLS — and error bodies are truncated to 300 characters before they reach a log.
 - The plugin cannot update itself: Hermes' catalog pins a full commit SHA precisely so
   that installed code cannot move to an unreviewed revision.
