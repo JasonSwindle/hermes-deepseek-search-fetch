@@ -22,7 +22,7 @@ Wires DeepSeek's [Search & Fetch APIs](https://api-docs.deepseek.com/guides/sear
 | Registered provider | `deepseek` — the value `web.search_backend` / `web.extract_backend` hold |
 | Kind | `backend` — registers one web provider and one tool (`deepseek_image_search`); no hooks |
 | Dependencies | none beyond the standard library and the `httpx` Hermes already ships |
-| Tests | 141 stdlib unit + contract tests, 11 Hypothesis property tests — offline, keyless, unbilled — plus `dsweb-integration.py`, 22 checks against a real Hermes install |
+| Tests | 141 stdlib unit + contract tests, 11 Hypothesis property tests — offline, keyless, unbilled — plus `tests/dsweb-integration.py`, 22 checks against a real Hermes install |
 | Licence | MIT |
 | Affiliation | Community plugin by Jason Swindle. **Not affiliated with DeepSeek.** DeepSeek is a trademark of its owner; this is an independent client. |
 
@@ -220,7 +220,7 @@ The tier is "no Hypothesis", not "no dependencies": the plugin imports `httpx`, 
 already has it). On Windows the dev interpreter is `.venv-dev\Scripts\python.exe`.
 
 Neither tier loads Hermes, so neither can prove the plugin matches the provider interface or how the
-dispatcher treats it. That is what `dsweb-integration.py` is for: it installs the plugin into a
+dispatcher treats it. That is what `tests/dsweb-integration.py` is for: it installs the plugin into a
 throwaway `HERMES_HOME` the way a stranger does, points `DEEPSEEK_BASE_URL` at a loopback mock (which
 the base-URL guard allows) and drives the real `web_search` / `web_extract` path — 22 checks covering
 the registered ABC/setup schema, the settings surface, retry behaviour, exact extract unescaping,
@@ -228,7 +228,7 @@ error-first batches, per-URL errors and the search-memo caveat. Offline, keyless
 by hand before a release:
 
 ```bash
-python dsweb-integration.py --hermes-home /tmp/dsw-it --hermes /path/to/hermes \
+python tests/dsweb-integration.py --hermes-home /tmp/dsw-it --hermes /path/to/hermes \
   --install <40-char-sha>
 ```
 
@@ -238,11 +238,11 @@ your checkout lives elsewhere. Without `--install` the harness tests whatever is
 that `HERMES_HOME` and prints a warning.
 
 Neither of those touches the vendor, so neither can show that DeepSeek accepts what we send.
-`dsweb-live-accept.py` is the one run that can, and it **spends money** — about $0.004 for its
+`tests/dsweb-live-accept.py` is the one run that can, and it **spends money** — about $0.004 for its
 five billable calls. Run it once before a release, never in CI:
 
 ```bash
-python dsweb-live-accept.py --spend
+python tests/dsweb-live-accept.py --spend
 ```
 
 It proves a live search returns hits with the vendor's signals, that `need_content` really returns

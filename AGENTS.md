@@ -24,7 +24,7 @@ Hermes ships.
 Then the tier that actually proves the plugin fits Hermes (neither unittest tier can):
 
 ```bash
-python dsweb-integration.py --hermes-home /tmp/dsw-it --hermes /path/to/hermes \
+python tests/dsweb-integration.py --hermes-home /tmp/dsw-it --hermes /path/to/hermes \
   --hermes-source /path/to/hermes-checkout --install <sha>
 ```
 
@@ -35,15 +35,9 @@ install --ref <sha>`, points it at a loopback mock, and drives the real dispatch
 time, the registered ABC/setup schema, retry counts, exact extract unescaping, error-first batches,
 per-URL errors, the search-memo caveat. Run it before every release pin.
 
-`hermes plugins validate` warns "private core imports" on that script (`tools.web_tools` and the
-registry import — catalog rule 9). That is expected and only a warning: the script *is* the
-integration tier, so it has to drive the real dispatcher, while the plugin's own runtime imports stay
-on documented public surfaces. Keep them out of `__init__.py`; the one core module the plugin does
-read is `hermes_cli.config` (public allowlist) for `web.extract_timeout`.
+Both dev scripts live in `tests/` (`tests/dsweb-integration.py`, `tests/dsweb-live-accept.py`), the same layout as the OCR and TTS plugins. `hermes plugins validate` skips `tests/`, so the catalog rule-9 "private core imports" warning for the integration tier's `tools.web_tools` and registry imports no longer appears and validation passes clean. The plugin's own runtime imports stay on documented public surfaces: keep them out of `__init__.py`; the one core module the plugin does read is `hermes_cli.config` (public allowlist) for `web.extract_timeout`.
 
-And once, before a release pin — the only run that touches the vendor, and the only one that costs
-money (~$0.004): `python dsweb-live-accept.py --spend`. It now captures the raw fetch/search bodies
-and asserts the vendor-escaping premise before unescaping; it needs a real key; never wire it into CI.
+And once, before a release pin — the only run that touches the vendor, and the only one that costs money (~$0.004): `python tests/dsweb-live-accept.py --spend`. It now captures the raw fetch/search bodies and asserts the vendor-escaping premise before unescaping; it needs a real key; never wire it into CI.
 
 The live acceptance does not normally provoke 429s. A one-off manual probe on 2026-10-19 did: a
 30-request same-domain Fetch burst produced three 429s (`Your current QPS: 25`, no `Retry-After`),
@@ -54,7 +48,7 @@ suite or run it routinely. The documented QPS was 5/5 on 2026-10-18 and 100/25 b
 
 Vendor assumptions that no mock can pin:
 - The vendor **ignores unknown request-body fields**, so a silent field rename would return 200 with default behaviour rather than an error. The image tool makes that visible by rejecting an echoed `type` that does not match the requested type; the live acceptance still checks actual values (signals, content, escaping), not just `success`.
-- Fetch content's backslash escaping is **undocumented** and unversioned. `dsweb-live-accept.py`
+- Fetch content's backslash escaping is **undocumented** and unversioned. `tests/dsweb-live-accept.py`
   captures the raw body and asserts the escape before the plugin reverses it; that raw-wire check is
   the tripwire. Do not replace the unescaper with a heuristic — a wrong heuristic corrupts valid
   Markdown, while the live check tells us when the vendor changes.
