@@ -24,7 +24,6 @@ be silently re-served by the keyless ring instead.
 """
 from __future__ import annotations
 
-import base64
 import ipaddress
 import json
 import logging
@@ -89,7 +88,6 @@ _SEARCH_LIMIT_CAP = 50  # DeepSeek count: 1-50
 _SEARCH_QUERY_MAX = 10_000  # vendor: query 1-10,000 Unicode characters
 _QUERY_CUT_FLOOR = 7_500  # accept a word cut only when it keeps at least 75%
 _IMAGE_URL_MAX = 8_192  # vendor: image.url up to 8,192 characters
-_IMAGE_BYTES_MAX = 32 * 1024 * 1024  # vendor: decoded image up to 32 MiB
 _IMAGE_COUNT_DEFAULT = 5
 
 # Search & Fetch are read-only, and the vendor's rule for them is specific:
@@ -246,32 +244,6 @@ def _validate_image_region(value: Any) -> dict[str, Any]:
     if not float(region["y_max"]) > float(region["y_min"]):
         raise ValueError("region.y_max must be greater than region.y_min")
     return region
-
-
-def _read_image_base64(value: Any) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError("image_path must be a non-empty path string")
-    path = _utf8_safe(value)
-    if not os.path.isfile(path):
-        raise ValueError(f"image_path does not exist or is not a file: {path}")
-    try:
-        size = os.path.getsize(path)
-    except OSError as exc:
-        raise ValueError(f"image_path cannot be read: {exc}") from exc
-    if size > _IMAGE_BYTES_MAX:
-        raise ValueError(
-            f"image_path is too large ({size} bytes; vendor limit {_IMAGE_BYTES_MAX} bytes)"
-        )
-    try:
-        with open(path, "rb") as handle:
-            data = handle.read(_IMAGE_BYTES_MAX + 1)
-    except OSError as exc:
-        raise ValueError(f"image_path cannot be read: {exc}") from exc
-    if len(data) > _IMAGE_BYTES_MAX:
-        raise ValueError(
-            f"image_path is too large (> {_IMAGE_BYTES_MAX} bytes; vendor limit 32 MiB)"
-        )
-    return base64.b64encode(data).decode("ascii")
 
 
 def _sanitize_json(value: Any) -> Any:
@@ -791,18 +763,18 @@ class DeepSeekWebSearchProvider(WebSearchProvider):
         try:
             if not isinstance(params, dict):
                 raise ValueError("arguments must be an object")
+            if params.get("image_path") is not None:
+                raise ValueError(
+                    "image_path is not supported: deepseek_image_search accepts only "
+                    "image_url (DeepSeek fetches the URL server-side) or a text query"
+                )
             if not self.is_available():
                 return {"success": False, "error": _missing_key_error()}
             has_url = params.get("image_url") is not None
-            has_path = params.get("image_path") is not None
-            if has_url and has_path:
-                raise ValueError(
-                    "image_url and image_path are mutually exclusive; provide only one"
-                )
-            has_image = has_url or has_path
+            has_image = has_url
             region_value = params.get("region")
             if region_value is not None and not has_image:
-                raise ValueError("region is only valid with image_url or image_path")
+                raise ValueError("region is only valid with image_url")
             count = _image_count(params.get("count"))
             query = _prepare_image_query(params.get("query"), required=not has_image)
             region = (_validate_image_region(region_value)
@@ -812,9 +784,6 @@ class DeepSeekWebSearchProvider(WebSearchProvider):
                 image_object: dict[str, Any] = {
                     "url": _validate_image_url(params.get("image_url")),
                 }
-            elif has_path:
-                search_type = "image_to_image"
-                image_object = {"base64": _read_image_base64(params.get("image_path"))}
             else:
                 search_type = "text_to_image"
                 image_object = {}
@@ -935,16 +904,16 @@ class DeepSeekWebSearchProvider(WebSearchProvider):
 
 _IMAGE_SEARCH_DESCRIPTION = (
     "Search images through DeepSeek's Search API. Use text_to_image with a query, or "
-    "image_to_image with an image_url or local image_path (exactly one), an optional "
+    "image_to_image with an image_url, an optional "
     "auxiliary query, and an optional region to search only part of the image. Returns "
     "image hits with page URL, title, description, image_url, thumbnail_url, origin_url, "
     "image_alt, rerank_score, authority, date, site_name and site_icon; content is "
     "included only when the need_content setting is enabled. Image links are opaque "
     "strings that expire after 7 days; never rewrite them. Limits: JPEG, PNG, GIF "
-    "(first frame) or WebP; 10 to 8192 px per side; image up to 32 MiB; image_url up "
-    "to 8192 characters; request body up to 48 MiB. Billed $0.75 per 1,000 successful "
-    "requests (failed and empty requests are free); text and image search share the "
-    "100 QPS Search quota."
+    "(first frame) or WebP; 10 to 8192 px per side; image_url up to 8192 characters; "
+    "request body up to 48 MiB. The image_url is fetched by DeepSeek server-side and "
+    "the tool reads no local files. Billed $0.75 per 1,000 successful requests (failed "
+    "and empty requests are free); text and image search share the 100 QPS Search quota."
 )
 
 _IMAGE_SEARCH_SCHEMA = {
@@ -965,16 +934,9 @@ _IMAGE_SEARCH_SCHEMA = {
                 "type": "string",
                 "description": (
                     "HTTP or HTTPS URL of the query image, with a host and no username or "
-                    "password, at most 8192 characters. Use either image_url or image_path, "
-                    "not both. Supplying an image selects image_to_image."
-                ),
-            },
-            "image_path": {
-                "type": "string",
-                "description": (
-                    "Path to a local query image file, read and sent as image.base64 without "
-                    "a data: prefix; must exist and be at most 32 MiB decoded. Use either "
-                    "image_url or image_path, not both."
+                    "password, at most 8192 characters. DeepSeek fetches the URL "
+                    "server-side; the tool reads no local files. Supplying an image_url "
+                    "selects image_to_image."
                 ),
             },
             "region": {

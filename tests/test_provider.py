@@ -19,7 +19,6 @@ tier, `tests/dsweb-integration.py` — it installs the plugin into a
 throwaway HERMES_HOME through `hermes plugins install --ref <sha>`, points it at
 a loopback mock and drives the real `web_search` / `web_extract` dispatcher.
 """
-import base64
 import gzip
 import importlib.util
 import json
@@ -782,32 +781,19 @@ class TestImageSearchContract(MockVendor):
         })
         self.assertEqual(out["data"]["type"], "image_to_image")
 
-    def test_image_to_image_with_base64_file(self):
+    def test_image_path_is_refused_before_request(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "query.png"
-            data = b"\x89PNG\r\n\x1a\nfake-image-bytes"
-            path.write_bytes(data)
-            _, _, tool = self._tool("img_b64")
-            out = self._call(tool, {"image_path": str(path)})
-        self.assertTrue(out["success"], out)
-        body = self.last_body()
-        self.assertEqual(body["type"], "image_to_image")
-        self.assertNotIn("query", body)
-        self.assertEqual(set(body["image"]), {"base64"})
-        encoded = body["image"]["base64"]
-        self.assertFalse(encoded.startswith("data:"))
-        self.assertEqual(base64.b64decode(encoded), data)
-        self.assertEqual(out["data"]["type"], "image_to_image")
-
-    def test_both_image_arguments_are_refused_before_request(self):
-        _, _, tool = self._tool("img_both")
-        out = self._call(tool, {
-            "image_url": "https://img.example.invalid/query.png",
-            "image_path": "/tmp/also-an-image.png",
-        })
-        self.assertFalse(out["success"])
-        self.assertIn("mutually exclusive", out["error"])
-        self.assertEqual(Handler.requests, [])
+            path.write_bytes(b"\x89PNG\r\n\x1a\nfake-image-bytes")
+            _, _, tool = self._tool("img_path_refused")
+            for params in ({"image_path": "/etc/hostname"},
+                           {"image_path": str(path)}):
+                with self.subTest(params=params):
+                    Handler.requests.clear()
+                    out = self._call(tool, params)
+                    self.assertFalse(out["success"])
+                    self.assertIn("image_path", out["error"])
+                    self.assertEqual(Handler.requests, [])
 
     def test_no_image_and_no_query_is_refused_before_request(self):
         _, _, tool = self._tool("img_noquery")
@@ -849,20 +835,6 @@ class TestImageSearchContract(MockVendor):
                 })
                 self.assertFalse(out["success"], index)
                 self.assertEqual(Handler.requests, [])
-
-    def test_missing_and_oversized_files_are_refused_before_request(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            missing = Path(tmp) / "missing.png"
-            oversized = Path(tmp) / "oversized.bin"
-            with open(oversized, "wb") as fh:
-                fh.truncate(32 * 1024 * 1024 + 1)
-            _, _, tool = self._tool("img_files")
-            for path in (missing, oversized):
-                with self.subTest(path=str(path)):
-                    Handler.requests.clear()
-                    out = self._call(tool, {"image_path": str(path)})
-                    self.assertFalse(out["success"])
-                    self.assertEqual(Handler.requests, [])
 
     def test_count_is_clamped_1_to_50(self):
         _, _, tool = self._tool("img_count")
@@ -1039,7 +1011,10 @@ class TestImageSearchContract(MockVendor):
         params = schema["parameters"]
         self.assertEqual(params["type"], "object")
         self.assertEqual(set(params["properties"]),
-                         {"query", "image_url", "image_path", "region", "count"})
+                         {"query", "image_url", "region", "count"})
+        self.assertNotIn("image_path", json.dumps(schema))
+        self.assertNotIn("image_path", tool["description"])
+        self.assertNotIn("base64", tool["description"])
         self.assertEqual(params["properties"]["count"]["default"], 5)
         self.assertTrue(callable(tool["handler"]))
         self.assertTrue(callable(tool["check_fn"]))
