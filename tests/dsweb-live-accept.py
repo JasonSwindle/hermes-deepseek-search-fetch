@@ -8,7 +8,7 @@ It spends money: DeepSeek bills $0.75 per 1,000 successful requests, and this ma
 them. Failed calls are free. Run it only with `--spend`, and only when the code is ready to ship.
 
     export DEEPSEEK_API_KEY=***          # or let Hermes resolve it from its config layer
-    python dsweb-live-accept.py --spend
+    python tests/dsweb-live-accept.py --spend
 
 Deliberately not wired into CI: a test that bills on every push is a test nobody keeps.
 
@@ -23,7 +23,7 @@ What it proves, and what it cannot:
     the vendor's own 400 is no longer reachable through the plugin, and the 10,000-character
     cap itself stays pinned by the unit tests).
 It does not prove retry behaviour (that would mean provoking 429s on a real account) or anything
-about a Hermes session — `dsweb-integration.py` covers the dispatcher with a mock.
+about a Hermes session — `tests/dsweb-integration.py` covers the dispatcher with a mock.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ import sys
 from typing import Any
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent
+REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 # A Markdown-heavy page, the same repro as issue #1: its raw content carries
